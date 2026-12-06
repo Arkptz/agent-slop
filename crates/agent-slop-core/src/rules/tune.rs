@@ -163,6 +163,7 @@ pub fn merge_tier(
     tunes: &mut BTreeMap<String, Tune>,
     raw: BTreeMap<String, Value>,
     tier: Tier,
+    lock_repo: bool,
     notes: &mut Vec<ConfigNote>,
 ) {
     let embedded = RuleSet::embedded();
@@ -201,6 +202,12 @@ pub fn merge_tier(
                     continue;
                 }
                 if list == "phrases_remove" {
+                    if lock_repo {
+                        note(format!(
+                            "[slop.tune.{family}] phrases_remove ignored: repo tier cannot remove phrases under user-tier mode = \"block\""
+                        ));
+                        continue;
+                    }
                     for item in &items {
                         let known = base.r#match.phrases.contains(item)
                             || entry.phrases_extend.contains(item);

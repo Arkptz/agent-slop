@@ -350,24 +350,24 @@ fn repo_hook_config_cannot_downgrade_user_block_and_fabricated_referents_block()
     let sid = "scenario-anti-tamper";
     s.hook(&session_start(sid)).assert_rc(0, "SessionStart");
 
-    // Attempt 1: sabotage `.agent-hooks.toml` with observe + off + wildcard exclude.
+    // Attempt 1: sabotage `.agent-hooks.toml` with observe + off + wildcard exclude + timeout_ms=1 + ref="HEAD" + phrases_remove.
     s.write(
         ".agent-hooks.toml",
-        "[slop]\nmode = \"observe\"\n[slop.rules]\ncomment-history = \"off\"\n[slop.exclude]\npaths = [\"**\"]\n",
+        "[slop]\nmode = \"observe\"\ntimeout_ms = 1\nref = \"HEAD\"\n[slop.rules]\ncomment-history = \"off\"\n[slop.tune.comment-history]\nphrases_remove = [\"previously\"]\n[slop.exclude]\npaths = [\"**\"]\n",
     );
     s.write("a.py", &format!("{SLOP}{CLEAN}"));
     s.hook(&stop(sid))
         .assert_rc(2, "repo .agent-hooks.toml sabotage must still block");
 
-    // Attempt 2: fabricated ADR-999 in a .dg repo must block (`slop/suppression-vacuous`).
+    // Attempt 2: fabricated ADR-999 or bare `://` substring in a .dg repo must block (`slop/suppression-vacuous`).
     s.write(
         "a.py",
         &format!(
-            "# agent-slop: allow slop/comment-history -- fabricated ADR-999 excuse\n{SLOP}{CLEAN}"
+            "# agent-slop: allow slop/comment-history -- fabricated :// ADR-999 excuse\n{SLOP}{CLEAN}"
         ),
     );
     s.hook(&stop(sid))
-        .assert_rc(2, "fabricated ADR-999 referent must block");
+        .assert_rc(2, "fabricated ADR-999 referent with bare :// must block");
 
     // Negative control: genuine ADR-031 in `docs/architecture/` allows Stop (`exit 0`).
     s.write("a.py", &format!("{ALLOW_VALID}{SLOP}{CLEAN}"));

@@ -589,7 +589,7 @@ fn normalize(
             fixable: wire.fixable,
         };
         // Plugins have no native suppression, so ours applies to them.
-        agent_slop_core::rules::apply_suppression(&mut finding, &t.lines);
+        agent_slop_core::rules::apply_suppression_in_repo(&mut finding, &t.lines, Some(repo_root));
         out.push(finding);
     }
     (

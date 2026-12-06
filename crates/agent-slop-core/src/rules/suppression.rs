@@ -30,9 +30,6 @@ impl Referent {
 
     #[must_use]
     pub fn is_match_in_repo(&self, s: &str, repo_root: Option<&Path>) -> bool {
-        if s.contains("://") {
-            return true;
-        }
         s.split_whitespace()
             .any(|tok| is_referent_token(tok, repo_root))
     }
@@ -89,6 +86,23 @@ fn is_safe_repo_rel_path(rel: &str) -> bool {
 }
 
 fn is_referent_token(tok: &str, repo_root: Option<&Path>) -> bool {
+    let url_cand = tok
+        .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '<' | '>' | '"' | '\''))
+        .trim_end_matches('.');
+    if let Some(rest) = url_cand
+        .strip_prefix("https://")
+        .or_else(|| url_cand.strip_prefix("http://"))
+    {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_name = host.split(':').next().unwrap_or("");
+        return !host_name.is_empty()
+            && (host_name.contains('.') || host_name.eq_ignore_ascii_case("localhost"))
+            && !host_name.starts_with('.')
+            && !host_name.ends_with('.')
+            && host_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+    }
     let t = tok.trim_matches(|c: char| {
         !c.is_alphanumeric() && c != '/' && c != '-' && c != '_' && c != '.' && c != '#' && c != ':'
     });

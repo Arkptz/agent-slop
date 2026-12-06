@@ -298,12 +298,24 @@ pub fn compile(
 ) -> Vec<LoadedRule> {
     let mut notes = std::mem::take(&mut cfg.notes);
 
+    let user_ids: std::collections::BTreeSet<String> =
+        user_rules.iter().map(|r| r.id.clone()).collect();
     let mut by_id: BTreeMap<String, LoadedRule> = user_rules
         .iter()
         .map(|r| (r.id.clone(), r.clone()))
         .collect();
     for r in repo_rules {
         if by_id.contains_key(&r.id) {
+            if cfg.user_enforced_block {
+                notes.push(ConfigNote {
+                    tier: Tier::Repo,
+                    reason: format!(
+                        "custom rule {} ignored: repo tier cannot replace user-tier custom rule under mode = \"block\"",
+                        r.id
+                    ),
+                });
+                continue;
+            }
             notes.push(ConfigNote {
                 tier: Tier::Repo,
                 reason: format!("custom rule {} replaces the user-tier file whole", r.id),
@@ -314,6 +326,23 @@ pub fn compile(
 
     for loaded in by_id.values() {
         let id = loaded.id.clone();
+        let file_floor = declared_level(&loaded.rule, loaded.tier, &mut notes);
+        if cfg.user_enforced_block
+            && user_ids.contains(&id)
+            && !cfg.user_override_keys.contains(&id)
+            && let Some(repo_ovr) = cfg.overrides.get(&id).copied()
+            && repo_ovr.rank() < file_floor.rank()
+        {
+            notes.push(ConfigNote {
+                tier: Tier::Repo,
+                reason: format!(
+                    "[slop.rules.overrides] \"{id}\" = \"{}\" ignored: repo tier cannot lower user custom rule below `{}` under mode = \"block\"",
+                    repo_ovr.as_str(),
+                    file_floor.as_str()
+                ),
+            });
+            cfg.overrides.remove(&id);
+        }
         // An explicit config entry wins over the file's declared level, in
         // either table; `error` there passes the same strict-lint bar.
         let in_overrides = cfg.overrides.contains_key(&id);
@@ -342,8 +371,7 @@ pub fn compile(
             }
             Some(_) => {}
             None => {
-                let level = declared_level(&loaded.rule, loaded.tier, &mut notes);
-                cfg.rules.insert(id, level);
+                cfg.rules.insert(id, file_floor);
             }
         }
     }

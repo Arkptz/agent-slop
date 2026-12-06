@@ -286,6 +286,10 @@ pub struct ResolvedConfig {
     /// Repository root when resolved against a repo path; enables referent
     /// existence checks for `agent-slop: allow` directives.
     pub repo_root: Option<PathBuf>,
+    /// True when the user tier explicitly configured `mode = "block"`.
+    pub user_enforced_block: bool,
+    /// Rule IDs explicitly overridden by the user tier.
+    pub user_override_keys: std::collections::BTreeSet<String>,
     pub notes: Vec<ConfigNote>,
 }
 
@@ -409,6 +413,8 @@ pub fn builtin_config() -> ResolvedConfig {
         tune: BTreeMap::new(),
         ruleset: RuleSet::embedded(),
         repo_root: None,
+        user_enforced_block: false,
+        user_override_keys: std::collections::BTreeSet::new(),
         notes: Vec::new(),
     }
 }
@@ -474,6 +480,7 @@ fn resolve_tiers(user: Option<&str>, repo: Option<&str>) -> ResolvedConfig {
         if let Some(slop) = parsed.slop {
             if tier == Tier::User && slop.mode == Some(Mode::Block) {
                 user_enforced_block = true;
+                cfg.user_enforced_block = true;
             }
             if let Some(rules) = &slop.rules {
                 for family in rules.families.keys() {
@@ -735,7 +742,14 @@ fn apply_section(
     let lock_repo = tier == Tier::Repo && user_enforced_block;
 
     if let Some(ref_) = section.ref_ {
-        cfg.ref_ = ref_;
+        if lock_repo {
+            notes.push(ConfigNote {
+                tier,
+                reason: "[slop] ref ignored: repo tier cannot alter diff base under user-tier mode = \"block\"".into(),
+            });
+        } else {
+            cfg.ref_ = ref_;
+        }
     }
     if let Some(mode) = section.mode {
         if lock_repo && mode == Mode::Observe {
@@ -751,7 +765,17 @@ fn apply_section(
         cfg.language = Some(language);
     }
     if let Some(timeout_ms) = section.timeout_ms {
-        cfg.timeout_ms = timeout_ms;
+        const MIN_REPO_BLOCK_TIMEOUT_MS: u64 = 500;
+        if lock_repo && timeout_ms < MIN_REPO_BLOCK_TIMEOUT_MS {
+            notes.push(ConfigNote {
+                tier,
+                reason: format!(
+                    "[slop] timeout_ms = {timeout_ms} ignored: repo tier cannot starve timeout below `{MIN_REPO_BLOCK_TIMEOUT_MS}` ms under user-tier mode = \"block\""
+                ),
+            });
+        } else {
+            cfg.timeout_ms = timeout_ms;
+        }
     }
     if let Some(rules) = section.rules {
         for (family, level) in rules.families {
@@ -786,6 +810,9 @@ fn apply_section(
                     ),
                 });
             } else {
+                if tier == Tier::User {
+                    cfg.user_override_keys.insert(rule_id.clone());
+                }
                 cfg.overrides.insert(rule_id, level);
             }
         }
@@ -823,12 +850,12 @@ fn apply_section(
         }
     }
     if let Some(raw_tune) = section.tune {
-        tune::merge_tier(&mut cfg.tune, raw_tune, tier, notes);
+        tune::merge_tier(&mut cfg.tune, raw_tune, tier, lock_repo, notes);
     }
     if let Some(plugins) = section.plugins {
         for (name, value) in plugins {
             match value.try_into::<RawPlugin>() {
-                Ok(raw) => apply_plugin(cfg, &name, raw, tier, notes),
+                Ok(raw) => apply_plugin(cfg, &name, raw, tier, lock_repo, notes),
                 Err(err) => notes.push(ConfigNote {
                     tier,
                     reason: format!("[slop.plugins.{name}] dropped, wrong types: {err}"),
@@ -858,21 +885,66 @@ fn apply_section(
     }
     if let Some(linters) = section.linters {
         for (name, linter) in linters {
-            let entry = cfg.linters.entry(name).or_default();
+            let prefix = format!("{name}/");
+            let locks_blocking_linter = lock_repo
+                && cfg.user_override_keys.iter().any(|k| {
+                    k.starts_with(&prefix) && cfg.overrides.get(k) == Some(&RuleLevel::Error)
+                });
+            let entry = cfg.linters.entry(name.clone()).or_default();
             if let Some(enable) = linter.enable {
-                entry.enable = enable;
+                if locks_blocking_linter && !enable && entry.enable {
+                    notes.push(ConfigNote {
+                        tier,
+                        reason: format!(
+                            "[slop.linters.{name}] enable = false ignored: repo tier cannot disable linter carrying user error rules under mode = \"block\""
+                        ),
+                    });
+                } else {
+                    entry.enable = enable;
+                }
             }
             if let Some(select) = linter.select {
-                entry.select = Some(select);
+                if locks_blocking_linter {
+                    notes.push(ConfigNote {
+                        tier,
+                        reason: format!(
+                            "[slop.linters.{name}] select ignored: repo tier cannot narrow linter carrying user error rules under mode = \"block\""
+                        ),
+                    });
+                } else {
+                    entry.select = Some(select);
+                }
             }
             if let Some(ignore) = linter.ignore {
-                entry.ignore = Some(ignore);
+                if locks_blocking_linter && !ignore.is_empty() {
+                    notes.push(ConfigNote {
+                        tier,
+                        reason: format!(
+                            "[slop.linters.{name}] ignore ignored: repo tier cannot suppress linter carrying user error rules under mode = \"block\""
+                        ),
+                    });
+                } else {
+                    entry.ignore = Some(ignore);
+                }
             }
             if let Some(severity) = linter.severity {
                 entry.severity = severity;
             }
             for (rule_id, level) in linter.overrides.unwrap_or_default() {
-                entry.overrides.insert(rule_id, level);
+                if lock_repo
+                    && let Some(floor) = entry.overrides.get(&rule_id).copied()
+                    && floor == RuleLevel::Error
+                    && level.rank() < floor.rank()
+                {
+                    notes.push(ConfigNote {
+                        tier,
+                        reason: format!(
+                            "[slop.linters.{name}.overrides] \"{rule_id}\" ignored: repo tier cannot lower user error rule under mode = \"block\""
+                        ),
+                    });
+                } else {
+                    entry.overrides.insert(rule_id, level);
+                }
             }
         }
     }
@@ -887,6 +959,7 @@ fn apply_plugin(
     name: &str,
     raw: RawPlugin,
     tier: Tier,
+    lock_repo: bool,
     notes: &mut Vec<ConfigNote>,
 ) {
     let mut note = |reason: String| notes.push(ConfigNote { tier, reason });
@@ -935,10 +1008,27 @@ fn apply_plugin(
                 }
             }
             if let Some(enable) = raw.enable {
-                entry.enable = enable;
+                if lock_repo && !entry.command.is_empty() && !enable && entry.enable {
+                    note(format!(
+                        "[slop.plugins.{name}] enable = false ignored: repo tier cannot disable user-enabled plugin under mode = \"block\""
+                    ));
+                } else {
+                    entry.enable = enable;
+                }
             }
             if let Some(severity) = raw.severity {
-                entry.severity = Some(severity);
+                if lock_repo
+                    && !entry.command.is_empty()
+                    && entry
+                        .severity
+                        .is_some_and(|floor| severity.rank() < floor.rank())
+                {
+                    note(format!(
+                        "[slop.plugins.{name}] severity ignored: repo tier cannot lower user-configured plugin severity under mode = \"block\""
+                    ));
+                } else {
+                    entry.severity = Some(severity);
+                }
             }
         }
     }
