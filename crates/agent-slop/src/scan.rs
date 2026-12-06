@@ -170,7 +170,11 @@ fn run_linters(
                 // the file's lines are already in hand here.
                 for f in &mut found {
                     if let Some(lines) = file_lines.get(&f.file) {
-                        agent_slop_core::rules::apply_suppression(f, lines);
+                        agent_slop_core::rules::apply_suppression_in_repo(
+                            f,
+                            lines,
+                            cfg.repo_root.as_deref(),
+                        );
                     }
                 }
                 findings.extend(found);

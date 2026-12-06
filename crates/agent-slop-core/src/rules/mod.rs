@@ -39,7 +39,9 @@ pub fn scan_source(cfg: &ResolvedConfig, file: &str, source: &str) -> Vec<Findin
         // STANDALONE allow line is skipped as content (it suppresses the
         // next line), but a content comment with a trailing directive is
         // scanned normally and suppressed by its own line.
-        if let Some(allow) = suppression::parse_allow(&comment.text) {
+        if let Some(allow) =
+            suppression::parse_allow_in_repo(&comment.text, cfg.repo_root.as_deref())
+        {
             if !allow.valid {
                 findings.push(meta_finding(
                     file,
@@ -131,7 +133,7 @@ fn evaluate_custom(
         suppression: None,
         fixable: true,
     };
-    apply_suppression(&mut finding, lines);
+    apply_suppression_in_repo(&mut finding, lines, cfg.repo_root.as_deref());
     Some(finding)
 }
 
@@ -351,7 +353,7 @@ fn evaluate_rule(
         fixable: true,
     };
 
-    apply_suppression(&mut finding, lines);
+    apply_suppression_in_repo(&mut finding, lines, cfg.repo_root.as_deref());
     Some(finding)
 }
 
@@ -359,13 +361,21 @@ fn evaluate_rule(
 /// when a standalone allow line precedes this comment. A suppressed
 /// finding is carried with its `Suppression`, never dropped.
 pub fn apply_suppression(finding: &mut Finding, lines: &[&str]) {
+    apply_suppression_in_repo(finding, lines, None);
+}
+
+pub fn apply_suppression_in_repo(
+    finding: &mut Finding,
+    lines: &[&str],
+    repo_root: Option<&std::path::Path>,
+) {
     let target = finding.line as usize; // 1-based
     let candidates = [
         lines.get(target.wrapping_sub(1)).copied(),
         prev_non_empty(lines, target.wrapping_sub(1)),
     ];
     for line in candidates.into_iter().flatten() {
-        let Some(allow) = suppression::parse_allow(line) else {
+        let Some(allow) = suppression::parse_allow_in_repo(line, repo_root) else {
             continue;
         };
         if allow.rule == finding.rule {

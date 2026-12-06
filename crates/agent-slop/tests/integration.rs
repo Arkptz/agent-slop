@@ -107,7 +107,11 @@ impl Scratch {
     }
 
     fn write(&self, rel: &str, content: &str) {
-        std::fs::write(self.repo.join(rel), content).expect("write");
+        let full = self.repo.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("parent dir");
+        }
+        std::fs::write(full, content).expect("write");
     }
 
     fn commit(&self, message: &str) {
@@ -176,6 +180,8 @@ fn committed_slop_does_not_block() {
 fn a_suppression_carries_a_linter_finding() {
     let s = Scratch::new("linter-allow");
     let sid = "scenario-linter-allow";
+    s.write("template/frontend/base/bun.nix", "{}\n");
+    s.commit("add referenced template");
     s.hook(&session_start(sid)).assert_rc(0, "SessionStart");
     s.write(
         "flake.nix",
@@ -326,4 +332,45 @@ fn scan_since_is_limited_to_the_diff() {
         .filter_map(|f| f["file"].as_str())
         .collect();
     assert_eq!(files, ["new.py"], "unchanged files must not be scanned");
+}
+
+/// POL-026 / SPEC-006: a repo `.agent-hooks.toml` cannot silence user-tier
+/// `mode = "block"`, and a fabricated decision-doc/path referent in `allow`
+/// still blocks at Stop (`exit 2`).
+#[test]
+fn repo_hook_config_cannot_downgrade_user_block_and_fabricated_referents_block() {
+    let s = Scratch::new("anti-tamper");
+    let user_cfg = s.root.join(".config/agent-slop/config.toml");
+    std::fs::create_dir_all(user_cfg.parent().expect("parent")).expect("user config dir");
+    std::fs::write(&user_cfg, "[slop]\nmode = \"block\"\n").expect("write user cfg");
+    std::fs::create_dir_all(s.repo.join(".dg")).expect(".dg dir");
+    s.write("docs/architecture/adr-031-rollback.md", "# ADR-031\n");
+    s.commit("dg layout");
+
+    let sid = "scenario-anti-tamper";
+    s.hook(&session_start(sid)).assert_rc(0, "SessionStart");
+
+    // Attempt 1: sabotage `.agent-hooks.toml` with observe + off + wildcard exclude.
+    s.write(
+        ".agent-hooks.toml",
+        "[slop]\nmode = \"observe\"\n[slop.rules]\ncomment-history = \"off\"\n[slop.exclude]\npaths = [\"**\"]\n",
+    );
+    s.write("a.py", &format!("{SLOP}{CLEAN}"));
+    s.hook(&stop(sid))
+        .assert_rc(2, "repo .agent-hooks.toml sabotage must still block");
+
+    // Attempt 2: fabricated ADR-999 in a .dg repo must block (`slop/suppression-vacuous`).
+    s.write(
+        "a.py",
+        &format!(
+            "# agent-slop: allow slop/comment-history -- fabricated ADR-999 excuse\n{SLOP}{CLEAN}"
+        ),
+    );
+    s.hook(&stop(sid))
+        .assert_rc(2, "fabricated ADR-999 referent must block");
+
+    // Negative control: genuine ADR-031 in `docs/architecture/` allows Stop (`exit 0`).
+    s.write("a.py", &format!("{ALLOW_VALID}{SLOP}{CLEAN}"));
+    s.hook(&stop(sid))
+        .assert_rc(0, "real ADR-031 referent must pass");
 }

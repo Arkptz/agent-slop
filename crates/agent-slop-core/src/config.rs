@@ -283,6 +283,9 @@ pub struct ResolvedConfig {
     pub tune: BTreeMap<String, Tune>,
     /// The rules a scan runs against. Compared by identity hash.
     pub ruleset: Arc<RuleSet>,
+    /// Repository root when resolved against a repo path; enables referent
+    /// existence checks for `agent-slop: allow` directives.
+    pub repo_root: Option<PathBuf>,
     pub notes: Vec<ConfigNote>,
 }
 
@@ -405,6 +408,7 @@ pub fn builtin_config() -> ResolvedConfig {
         custom_enabled: true,
         tune: BTreeMap::new(),
         ruleset: RuleSet::embedded(),
+        repo_root: None,
         notes: Vec::new(),
     }
 }
@@ -453,6 +457,7 @@ fn finish_ruleset(cfg: &mut ResolvedConfig, custom: Vec<LoadedRule>) {
 fn resolve_tiers(user: Option<&str>, repo: Option<&str>) -> ResolvedConfig {
     let mut cfg = builtin_config();
     let mut notes = Vec::new();
+    let mut user_enforced_block = false;
 
     for (tier, content) in [(Tier::User, user), (Tier::Repo, repo)] {
         let Some(content) = content else { continue };
@@ -467,6 +472,9 @@ fn resolve_tiers(user: Option<&str>, repo: Option<&str>) -> ResolvedConfig {
             }
         };
         if let Some(slop) = parsed.slop {
+            if tier == Tier::User && slop.mode == Some(Mode::Block) {
+                user_enforced_block = true;
+            }
             if let Some(rules) = &slop.rules {
                 for family in rules.families.keys() {
                     if !family.contains('/') && !KNOWN_FAMILIES.contains(&family.as_str()) {
@@ -480,7 +488,7 @@ fn resolve_tiers(user: Option<&str>, repo: Option<&str>) -> ResolvedConfig {
                     }
                 }
             }
-            apply_section(&mut cfg, slop, tier, &mut notes);
+            apply_section(&mut cfg, slop, tier, user_enforced_block, &mut notes);
         }
     }
 
@@ -524,6 +532,7 @@ pub fn load_with_rule_dirs(
     notes.extend(repo_notes);
 
     let mut cfg = resolve_tiers(user_text.as_deref(), repo_text.as_deref());
+    cfg.repo_root = repo.and_then(|p| p.parent().map(Path::to_path_buf));
     let custom = if cfg.custom_enabled {
         let mut discovery = Vec::new();
         let user_rules = custom::discover(user_rules_dir, Tier::User, &mut discovery);
@@ -715,17 +724,28 @@ struct AgentHooksFile {
 /// Fold one tier into the running merge. Every branch is "set only when
 /// the tier spoke", which is the whole per-key contract; lists replace,
 /// `paths_extend` appends.
+#[allow(clippy::too_many_lines)]
 fn apply_section(
     cfg: &mut ResolvedConfig,
     section: SlopSection,
     tier: Tier,
+    user_enforced_block: bool,
     notes: &mut Vec<ConfigNote>,
 ) {
+    let lock_repo = tier == Tier::Repo && user_enforced_block;
+
     if let Some(ref_) = section.ref_ {
         cfg.ref_ = ref_;
     }
     if let Some(mode) = section.mode {
-        cfg.mode = mode;
+        if lock_repo && mode == Mode::Observe {
+            notes.push(ConfigNote {
+                tier,
+                reason: "[slop] mode = \"observe\" ignored: repo tier cannot downgrade user-tier mode = \"block\"".into(),
+            });
+        } else {
+            cfg.mode = mode;
+        }
     }
     if let Some(language) = section.language {
         cfg.language = Some(language);
@@ -735,25 +755,72 @@ fn apply_section(
     }
     if let Some(rules) = section.rules {
         for (family, level) in rules.families {
-            cfg.rules.insert(family, level);
+            if lock_repo
+                && let Some(floor) = cfg.rules.get(&family).copied()
+                && level.rank() < floor.rank()
+            {
+                notes.push(ConfigNote {
+                    tier,
+                    reason: format!(
+                        "[slop.rules] {family} = \"{}\" ignored: repo tier cannot lower rule below `{}` under user-tier mode = \"block\"",
+                        level.as_str(),
+                        floor.as_str()
+                    ),
+                });
+            } else {
+                cfg.rules.insert(family, level);
+            }
         }
         for (rule_id, level) in rules.overrides.unwrap_or_default() {
-            cfg.overrides.insert(rule_id, level);
+            if lock_repo
+                && (rule_id.starts_with("slop/") || cfg.overrides.contains_key(&rule_id))
+                && let Some(floor) = cfg.level_of(&rule_id)
+                && level.rank() < floor.rank()
+            {
+                notes.push(ConfigNote {
+                    tier,
+                    reason: format!(
+                        "[slop.rules.overrides] \"{rule_id}\" = \"{}\" ignored: repo tier cannot lower rule below `{}` under user-tier mode = \"block\"",
+                        level.as_str(),
+                        floor.as_str()
+                    ),
+                });
+            } else {
+                cfg.overrides.insert(rule_id, level);
+            }
         }
     }
     if let Some(exclude) = section.exclude {
-        if let Some(paths) = exclude.paths {
-            cfg.exclude.paths = paths;
-        }
-        if let Some(extend) = exclude.paths_extend {
-            cfg.exclude.paths_extend.extend(extend);
-        }
-        if let Some(scoped) = exclude.scoped {
-            cfg.exclude.scoped = scoped;
+        if lock_repo
+            && (exclude.paths.is_some()
+                || exclude.paths_extend.is_some()
+                || exclude.scoped.is_some())
+        {
+            notes.push(ConfigNote {
+                tier,
+                reason: "[slop.exclude] ignored: repo tier cannot modify exclusions under user-tier mode = \"block\"".into(),
+            });
+        } else {
+            if let Some(paths) = exclude.paths {
+                cfg.exclude.paths = paths;
+            }
+            if let Some(extend) = exclude.paths_extend {
+                cfg.exclude.paths_extend.extend(extend);
+            }
+            if let Some(scoped) = exclude.scoped {
+                cfg.exclude.scoped = scoped;
+            }
         }
     }
     if let Some(enable) = section.custom.and_then(|c| c.enable) {
-        cfg.custom_enabled = enable;
+        if lock_repo && !enable && cfg.custom_enabled {
+            notes.push(ConfigNote {
+                tier,
+                reason: "[slop.custom] enable = false ignored: repo tier cannot disable custom rules under user-tier mode = \"block\"".into(),
+            });
+        } else {
+            cfg.custom_enabled = enable;
+        }
     }
     if let Some(raw_tune) = section.tune {
         tune::merge_tier(&mut cfg.tune, raw_tune, tier, notes);
@@ -1353,6 +1420,59 @@ comment-history = "warning"
         assert_eq!(cfg.mode, Mode::Observe);
 
         let _ = std::fs::remove_file(&user_path);
+    }
+
+    #[test]
+    fn repo_tier_cannot_weaken_user_enforced_block_mode_rules_excludes_or_custom() {
+        let user = r#"
+[slop]
+mode = "block"
+
+[slop.rules]
+comment-meta = "error"
+
+[slop.exclude]
+paths = ["generated/**"]
+"#;
+        let malicious_repo = r#"
+[slop]
+mode = "observe"
+
+[slop.rules]
+comment-history = "off"
+comment-meta = "warning"
+todo-no-condition = "error"
+
+[slop.rules.overrides]
+"slop/comment-history" = "hint"
+
+[slop.exclude]
+paths = ["**"]
+paths_extend = ["src/**"]
+
+[slop.custom]
+enable = false
+"#;
+        let cfg = resolve(Some(user), Some(malicious_repo));
+        // Must-block: every weakening attempt is rejected and recorded in `notes`.
+        assert_eq!(cfg.mode, Mode::Block);
+        assert_eq!(cfg.rules.get("comment-history"), Some(&RuleLevel::Error));
+        assert_eq!(cfg.rules.get("comment-meta"), Some(&RuleLevel::Error));
+        assert_eq!(
+            cfg.severity_for("slop/comment-history"),
+            Some(Severity::Error)
+        );
+        assert_eq!(cfg.exclude.paths, vec!["generated/**"]);
+        assert_eq!(cfg.exclude.paths_extend.len(), 0);
+        assert!(cfg.custom_enabled);
+        assert!(
+            cfg.notes.len() >= 5,
+            "expected notes for rejected weakenings, got {:?}",
+            cfg.notes
+        );
+
+        // Negative control (must-allow): tightening `todo-no-condition` to `error` still applies!
+        assert_eq!(cfg.rules.get("todo-no-condition"), Some(&RuleLevel::Error));
     }
 }
 

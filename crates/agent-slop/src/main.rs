@@ -401,6 +401,7 @@ const FROZEN_BLOCKING: [&str; 1] = ["slop/comment-history"];
 /// `observe`, and against the built-in tier alone every one of those
 /// passed. Each verdict names the tier that produced it. Embedded rule
 /// fixtures arrive with the rule-corpus work package.
+#[allow(clippy::too_many_lines)]
 fn run_self_test() -> ExitCode {
     let (user_path, repo_path) = config::tier_paths();
     let builtin = config::builtin_config();
@@ -457,13 +458,22 @@ fn run_self_test() -> ExitCode {
     // into `observe` is an inert gate, which is the state this command
     // exists to make visible.
     checks += 1;
-    let weakened = cfg.mode == config::Mode::Observe
-        && stages[..2].iter().any(|c| c.mode == config::Mode::Block);
+    let repo_attempted_mode_weaken = cfg
+        .notes
+        .iter()
+        .any(|n| n.tier == Tier::Repo && n.reason.contains("cannot downgrade user-tier mode"));
+    let weakened = (cfg.mode == config::Mode::Observe
+        && stages[..2].iter().any(|c| c.mode == config::Mode::Block))
+        || repo_attempted_mode_weaken;
     if weakened {
         failed += 1;
-        err(&format!(
-            "self-test: mode weakened to observe by the {} tier — the Stop gate never blocks",
+        let who = if repo_attempted_mode_weaken {
+            "repo"
+        } else {
             tier_of(&stages, |c| c.mode)
+        };
+        err(&format!(
+            "self-test: mode weakened to observe by the {who} tier — the Stop gate refuses repo downgrade"
         ));
     } else {
         out(&format!(

@@ -9,24 +9,32 @@
 //! `slop/suppression-vacuous` at error. Both ids are fixed vocabulary, not
 //! corpus families, so they parse from constants.
 
+use std::path::{Component, Path};
 use std::sync::OnceLock;
 
 pub const EMPTY_RULE: &str = "slop/suppression-empty";
 pub const VACUOUS_RULE: &str = "slop/suppression-vacuous";
 
-/// The SPEC-006 referent grammar, hand-rolled: URL, `(ADR|POL|SPEC|INC|
-/// TASK)-\d+`, issue ref `[\w./-]+#\d+`, a path containing a slash, or
+/// The SPEC-006 referent grammar, hand-rolled: URL, `(ADR|POL|SPEC|INC|OPP|
+/// PROC|TASK)-\d+`, issue ref `[\w./-]+#\d+`, a path containing a slash, or
 /// `date:YYYY-MM-DD`. No regex crate — one dependency less, and the grammar
 /// is small enough that a scanner over whitespace tokens stays readable.
 #[derive(Debug)]
 pub struct Referent;
 
 impl Referent {
+    #[must_use]
     pub fn is_match(&self, s: &str) -> bool {
+        self.is_match_in_repo(s, None)
+    }
+
+    #[must_use]
+    pub fn is_match_in_repo(&self, s: &str, repo_root: Option<&Path>) -> bool {
         if s.contains("://") {
             return true;
         }
-        s.split_whitespace().any(is_referent_token)
+        s.split_whitespace()
+            .any(|tok| is_referent_token(tok, repo_root))
     }
 }
 
@@ -35,7 +43,52 @@ pub fn referent() -> &'static Referent {
     R.get_or_init(|| Referent)
 }
 
-fn is_referent_token(tok: &str) -> bool {
+fn dg_doc_exists(root: &Path, id_lower: &str) -> bool {
+    fn walk_docs(dir: &Path, id_lower: &str, depth: usize) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        let exact = format!("{id_lower}.md");
+        let prefix = format!("{id_lower}-");
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if ft.is_dir() {
+                if !name.starts_with('.') && walk_docs(&entry.path(), id_lower, depth + 1) {
+                    return true;
+                }
+            } else if name == exact
+                || (name.starts_with(&prefix)
+                    && Path::new(&name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md")))
+            {
+                return true;
+            }
+        }
+        false
+    }
+    walk_docs(&root.join("docs"), id_lower, 0)
+}
+
+fn is_safe_repo_rel_path(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !rel.is_empty()
+        && !p.is_absolute()
+        && !p
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
+}
+
+fn is_referent_token(tok: &str, repo_root: Option<&Path>) -> bool {
     let t = tok.trim_matches(|c: char| {
         !c.is_alphanumeric() && c != '/' && c != '-' && c != '_' && c != '.' && c != '#' && c != ':'
     });
@@ -57,11 +110,16 @@ fn is_referent_token(tok: &str) -> bool {
         }
     }
     // Decision-doc id.
-    for p in ["ADR-", "POL-", "SPEC-", "INC-", "TASK-"] {
+    for p in ["ADR-", "POL-", "SPEC-", "INC-", "OPP-", "PROC-", "TASK-"] {
         if let Some(rest) = t.to_uppercase().strip_prefix(p)
             && !rest.is_empty()
             && rest.bytes().all(|b| b.is_ascii_digit())
         {
+            if let Some(root) = repo_root
+                && root.join(".dg").is_dir()
+            {
+                return dg_doc_exists(root, &t.to_lowercase());
+            }
             return true;
         }
     }
@@ -83,6 +141,13 @@ fn is_referent_token(tok: &str) -> bool {
         && t.chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '#'))
     {
+        let path_part = t.split('#').next().unwrap_or(t);
+        if !is_safe_repo_rel_path(path_part) {
+            return false;
+        }
+        if let Some(root) = repo_root {
+            return root.join(path_part).exists();
+        }
         return true;
     }
     false
@@ -136,6 +201,13 @@ pub fn is_standalone_allow(text: &str) -> bool {
 /// the trailing same-line form `(agent-slop: allow ... -- ...)`.
 #[must_use]
 pub fn parse_allow(text: &str) -> Option<AllowLine> {
+    parse_allow_in_repo(text, None)
+}
+
+/// Parse one `agent-slop: allow <rule-id> -- <reason>` line, verifying
+/// path and `.dg` decision-doc referents when `repo_root` is provided.
+#[must_use]
+pub fn parse_allow_in_repo(text: &str, repo_root: Option<&Path>) -> Option<AllowLine> {
     let t = text.trim_start();
     let t = t
         .strip_prefix("//")
@@ -170,7 +242,7 @@ pub fn parse_allow(text: &str) -> Option<AllowLine> {
 
     let (valid, violation) = if rest.chars().filter(|c| !c.is_whitespace()).count() < 12 {
         (false, Some(EMPTY_RULE))
-    } else if !referent().is_match(&rest) {
+    } else if !referent().is_match_in_repo(&rest, repo_root) {
         (false, Some(VACUOUS_RULE))
     } else {
         (true, None)
@@ -272,5 +344,52 @@ mod tests {
     fn ordinary_prose_is_not_an_allow_line() {
         assert!(parse_allow("// agent-slop allows some things").is_none());
         assert!(parse_allow("// TODO: fix later").is_none());
+    }
+
+    #[test]
+    fn opp_proc_and_repo_referent_existence_are_enforced() {
+        for s in ["OPP-052:", "PROC-005."] {
+            assert!(referent().is_match(s), "{s}");
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "agent-slop-suppression-repo-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".dg")).unwrap();
+        std::fs::create_dir_all(tmp.join("docs/architecture")).unwrap();
+        std::fs::create_dir_all(tmp.join("docs/opportunities")).unwrap();
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("docs/architecture/adr-031-real.md"), "# ADR-031\n").unwrap();
+        std::fs::write(
+            tmp.join("docs/opportunities/opp-052-prompts.md"),
+            "# OPP-052\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("src/real.rs"), "fn main() {}\n").unwrap();
+
+        // Negative control (must-allow): existing ADR, OPP, and repo path succeed.
+        for ok in [
+            "// agent-slop: allow slop/comment-history -- rollback required by ADR-031",
+            "// agent-slop: allow slop/comment-history -- scoped under OPP-052",
+            "// agent-slop: allow slop/comment-history -- mirrors src/real.rs#L1",
+        ] {
+            let parsed = parse_allow_in_repo(ok, Some(&tmp)).unwrap();
+            assert!(parsed.valid, "must allow real referent: {ok}");
+        }
+
+        // Must-block: fabricated ADR-999, fabricated path, and `..` traversal fail as vacuous!
+        for bad in [
+            "// agent-slop: allow slop/comment-history -- fabricated ADR-999 excuse",
+            "// agent-slop: allow slop/comment-history -- see src/does_not_exist.rs",
+            "// agent-slop: allow slop/comment-history -- escape ../outside/file.rs",
+        ] {
+            let parsed = parse_allow_in_repo(bad, Some(&tmp)).unwrap();
+            assert!(!parsed.valid, "must block fabricated referent: {bad}");
+            assert_eq!(parsed.violation, Some(VACUOUS_RULE));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
