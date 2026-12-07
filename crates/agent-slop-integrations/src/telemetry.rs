@@ -400,9 +400,12 @@ fn default_root() -> Option<PathBuf> {
 /// use (`background-tasks-probe.sh:82-85`).
 #[must_use]
 pub fn harness() -> &'static str {
-    match std::env::var_os("GROK_SESSION_ID") {
-        Some(_) => "grok",
-        None => "claude",
+    if std::env::var_os("GROK_SESSION_ID").is_some_and(|v| !v.is_empty()) {
+        "grok"
+    } else if std::env::var_os("AGY_SESSION_ID").is_some_and(|v| !v.is_empty()) {
+        "antigravity"
+    } else {
+        "claude"
     }
 }
 
